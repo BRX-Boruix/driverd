@@ -31,8 +31,8 @@ struct Served {
 
 /// 驱动进程跑满这么久（稳定存活）后再退出视为"正常重载"而非崩溃循环，重置退避计数。
 const STABLE_NS: u64 = 10_000_000_000; // 10s
-/// 事件循环阻塞上界 = 对账兜底 + 收尸/重拉延迟上界。
-const WAIT_TIMEOUT_NS: u64 = 1_000_000_000; // 1s
+/// 周期对账间隔 = 新设备/新装驱动发现 + 收尸/重拉延迟上界（有界休眠，不忙转）。
+const RECONCILE_INTERVAL_NS: u64 = 500_000_000; // 500ms
 
 fn log(msg: &[u8]) { let _ = write(STDOUT, b"[driverd] "); let _ = write(STDOUT, msg); let _ = write(STDOUT, b"\n"); }
 fn logf(args: core::fmt::Arguments) { let s = alloc::format!("{}", args); log(s.as_bytes()); }
@@ -161,7 +161,7 @@ fn respawn_dead(served: &mut Vec<Served>) -> u32 {
 ///     "稳定存活" 够久才退（健康重载），重置崩溃计数；否则崩溃叠加（退避）。
 ///  2. respawn_dead 对 pid=0 的按退避重拉（P2-2）。
 ///  3. 扫描 /modules 驱动 + /devices/list 设备，补 spawn 尚未接管且未认领的 (驱动,设备)
-///     （P2-1 自动装载 + 热插拔新设备到达后由事件循环触发本函数）。
+///     （P2-1 自动装载；新装驱动/新设备由周期对账循环每次唤醒触发本函数发现）。
 fn reconcile(served: &mut Vec<Served>) {
     let t = now();
     // 1. 收尸（waitpid_any 非阻塞轮询，WouldBlock/NotFound 即无子进程可收）。
@@ -216,29 +216,26 @@ fn reconcile(served: &mut Vec<Served>) {
     }
 }
 
-/// driverd 主流程：初始对账 + 事件循环（守护永不退出）。
+/// driverd 主流程：初始对账 + 周期对账循环（守护永不退出）。
+///
+/// **为何不用 `next_device_event_wait`（interrupt-to-futex）**：设备事件通道是
+/// **单消费者/单等待者**（kernel `sys_driver_event_next`：`EVENT_WAITER` 唯一登记，
+/// 并发第二个等待者即退化为非阻塞）。volumed 已是该通道的既定消费者。若 driverd
+/// 也去阻塞等事件，它作为第二等待者拿不到阻塞（立即返回 0/空），上层若按"超时→
+/// 对账"处理会退化成**忙转**（实测：单核上把其它 runnable 进程饿死，boot 爬行）。
+/// 因此 driverd 改用**有界休眠 + 周期对账**：每次唤醒扫 /modules + /devices 真值、
+/// 收尸重拉。新设备/新装驱动的发现延迟 ≤ RECONCILE_INTERVAL，语义与 ADR-030
+/// 卷守护最初的周期对账同源（不依赖共享事件通道，不与 volumed 争抢）。
 #[unsafe(no_mangle)]
 pub extern "C" fn user_main(_argc: isize, _argv: *const *const u8) -> i32 {
     log(b"driverd starting (ADR-037 P2-1/P2-2 runtime driver auto-loader)");
     let mut served: Vec<Served> = Vec::new();
     // 1. 初始对账：把 /modules 现有声明 + 当前设备自动拉起。
     reconcile(&mut served);
-    // 2. 事件循环：阻塞等设备拓扑事件（到达→可能有驱动要装）；超时→周期对账
-    //    （收尸/重拉 + 兜底发现新装驱动）。interrupt-to-futex，不忙转。
+    // 2. 周期对账循环：有界休眠（让出 CPU，不忙转）后全量对账。
     loop {
-        match next_device_event_wait(WAIT_TIMEOUT_NS) {
-            Ok(Some(ev)) => {
-                logf(format_args!("device event: {} {} (volatile={})", ev.event, ev.name, ev.volatile));
-                reconcile(&mut served); // 到达/离去都可能改变可装载设备集
-            }
-            Ok(None) => {
-                reconcile(&mut served); // 超时兜底对账
-            }
-            Err(e) => {
-                logf(format_args!("event syscall error: {e:?}"));
-                let _ = sleep(500_000_000);
-            }
-        }
+        let _ = sleep(RECONCILE_INTERVAL_NS);
+        reconcile(&mut served);
     }
 }
 
