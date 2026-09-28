@@ -1,35 +1,33 @@
 # driverd
 
-BORUIX's **driver auto-load daemon**: it scans the installed drivers, starts a driver process for each device they serve, and restarts them after a crash.
+BORUIX's driver loader daemon: starts drivers automatically from module manifests and device lists, and restarts them when they exit.
 
 [简体中文](README.md)
+
+Started by the system init process at boot; runs for the lifetime of the system. Takes no arguments.
 
 ## What it does
 
 ```
-[driverd] scanned /modules: 3 driver(s)
-[driverd] started driver "mynet" for device pci-ethernet-00-03-0
+binds from /modules/<driver>/manifest.json ←match→ devices in /devices/list
 ```
 
-| When | Behaviour |
-| --- | --- |
-| Boot | Scan the driver directory, resolve each driver's declared devices to ones that really exist, and start the corresponding driver process |
-| A new device arrives | If some driver's declaration matches it, start that driver automatically |
-| A driver exits or crashes | Reap it and **restart it automatically** |
+- At boot it scans each driver manifest under `/modules` and resolves declared bindings to real, unclaimed devices
+- It starts the matching driver ELF in resident mode, letting it claim the device
+- When a new device arrives or a new driver is installed, the next reconcile pass matches and starts it
+- A driver process that exits is restarted automatically; crash loops back off at 1, 2, 4, 8 seconds
 
-Drivers are started in **resident mode**, claiming their device and holding the claim.
+## Behaviour
 
-## Why it can restart after a crash
+- A binding is an exact device name or a prefix match ending in `*` (e.g. `pci-vga-*`)
+- Devices already claimed by another driver are skipped, never double-started
+- A driver that lived at least 10 seconds before exiting counts as a normal reload and resets the backoff; faster exits accumulate as crashes
+- One reconcile pass every 500 ms: reap, restart, match
 
-When a driver process disappears, its claim on the device is **automatically isolated** by the kernel — the device returns to an available state. So restarting is not merely "start the process again": the device itself really was released and the new process can claim it afresh.
+## Known limitations
 
-Restarts carry a **backoff**, so a driver that crashes repeatedly does not spiral into endless restarts.
-
-## Honest contract
-
-Loading and enumeration go by **real reads**; claim state is **verified** through the interface; restarts go by **real reaping**.
-
-One discipline in the design: **never claim "taken over" falsely**. To declare a device served, a process must genuinely be serving it.
+- Discovery of new devices and drivers is bounded by one reconcile interval
+- Running drivers are never unloaded; there is no hot unloading
 
 ## Building
 
@@ -37,25 +35,22 @@ One discipline in the design: **never claim "taken over" falsely**. To declare a
 cargo build --release
 ```
 
-Started by the system init process at boot, then resident.
-
-## Layout
+## Repository layout
 
 ```
 driverd/
-├── Cargo.toml    # package definition
+├── Cargo.toml    # package manifest
 ├── build.rs      # injects the linker script
-├── linker.ld     # user-space section layout
+├── linker.ld     # user-space segment layout
 └── src/
-    └── main.rs   # driver scanning, starting, and restarting
+    └── main.rs   # manifest parsing, device matching, restart loop
 ```
 
 ## Related projects
 
-- [`libsys`](https://github.com/BRX-Boruix/libsys) — provides the device and driver management interfaces
-- [`userdrv`](https://github.com/BRX-Boruix/userdrv) — the user-space driver template (what resident mode loads)
-- [`volumed`](https://github.com/BRX-Boruix/volumed) — a resident daemon of the same shape
-- [`init`](https://github.com/BRX-Boruix/init) — starts this daemon
+- [`userdrv`](https://github.com/BRX-Boruix/userdrv) — the user-space driver framework being loaded
+- [`volumed`](https://github.com/BRX-Boruix/volumed) — the volume daemon
+- [`libsys`](https://github.com/BRX-Boruix/libsys) — user-space system call wrappers
 
 ## License
 
