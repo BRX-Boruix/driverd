@@ -228,6 +228,18 @@ fn reconcile(served: &mut Vec<Served>) {
 /// 卷守护最初的周期对账同源（不依赖共享事件通道，不与 volumed 争抢）。
 #[unsafe(no_mangle)]
 pub extern "C" fn user_main(_argc: isize, _argv: *const *const u8) -> i32 {
+    // ---- J-TOKEN-C（ADR-043 决策 2 / ADR-044 落地第三件）：本进程 stdout 只进诊断通道 ----
+    //
+    // 本程序是 init 在启动链里自动拉起的**守护**，stdout 与用户的 shell 共用同一个
+    // sink ⇒ 诊断输出会插进用户正在输入的命令行。接上 `/devices/console-log`
+    // （dup2 到 fd 1/2）之后：**串口照收（诊断不断链），屏幕不再被打断**。
+    // 策略依据：ADR-043 把「非 owner 输出如何处置」定为用户态策略，本系统选「转日志」
+    // ——不选「丢弃」（丢弃等于丢证据，S09）。
+    //
+    // 失败**非致命**：接不上照常跑（守护功能不依赖 stdout），但如实报一行。
+    if libsys::attach_diagnostic_stdout().is_err() {
+        let _ = libsys::write(libsys::STDOUT, b"[driverd] WARN: attach_diagnostic_stdout failed\n");
+    }
     log(b"driverd starting (ADR-037 P2-1/P2-2 runtime driver auto-loader)");
     let mut served: Vec<Served> = Vec::new();
     // 1. 初始对账：把 /modules 现有声明 + 当前设备自动拉起。
